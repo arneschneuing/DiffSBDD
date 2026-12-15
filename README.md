@@ -137,14 +137,28 @@ python optimize.py --checkpoint checkpoints/crossdocked_fullatom_cond.ckpt --pdb
 
 Important parameters in the evolutionary algorithm are:
 - `--checkpoint`: The checkpoint to use for the noising-denoising model.
-- `--objective`: The optimization objective. Currently supports 'qed' for Quantitative Estimate of Drug-likeness and 'sa' for Synthetic Accessibility. Custom objectives can be implemented within the code.
+- `--objective`: The optimization objective. Currently supports 'qed' for Quantitative Estimate of Drug-likeness, 'sa' for Synthetic Accessibility, and 'smina_score' for pose scoring. Custom objectives can be implemented within the code.
 - `--population_size`: The size of the molecule population to maintain across the optimization generations.
 - `--evolution_steps`: The number of evolutionary steps (generations) to perform during the optimization process.
 - `--top_k`: The number of top-scoring molecules to select from one generation to the next.
 - `--timesteps`: The number of noise-denoise steps to use in the optimization algorithm. Defaults to 100 (out of T=500).
 
+#### Optimize with smina
 
+Install `smina.static` or `smina` on PATH and prepare a receptor PDBQT in the
+same coordinate frame as the input PDB and reference ligand. For example,
+after preparing `example/5ndu.pdbqt`:
 
+```bash
+python optimize.py --pdbfile example/5ndu.pdb --ref_ligand example/5ndu_C_8V2.sdf \
+    --objective smina_score --receptor example/5ndu.pdbqt --outfile output.sdf
+```
+
+Omit `--receptor` to replace the PDB filename extension with `.pdbqt`.
+Each generation is scored with `--score_only` without redocking. The CSV
+score is the negative of the reported affinity, so −8 kcal/mol ranks above
+−6 kcal/mol with scores of 8 and 6 respectively. Incomplete batches stop
+optimization to avoid assigning scores to the wrong molecules.
 
 ## Benchmarks
 ### CrossDocked

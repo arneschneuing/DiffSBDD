@@ -1,5 +1,7 @@
 import os
 import re
+import shutil
+import subprocess
 import tempfile
 import numpy as np
 import torch
@@ -16,9 +18,15 @@ except ModuleNotFoundError as e:
 
 
 def calculate_smina_score(pdb_file, sdf_file):
-    # add '-o <name>_smina.sdf' if you want to see the output
-    out = os.popen(f'smina.static -l {sdf_file} -r {pdb_file} '
-                   f'--score_only').read()
+    executable = shutil.which('smina.static') or shutil.which('smina')
+    if not executable:
+        raise FileNotFoundError("Install smina.static or smina on PATH")
+    result = subprocess.run(
+        [executable, '-l', str(sdf_file), '-r', str(pdb_file), '--score_only'],
+        capture_output=True, text=True)
+    if result.returncode:
+        raise RuntimeError(f"smina exited with {result.returncode}: {result.stderr.strip()}")
+    out = result.stdout
     matches = re.findall(
         r"Affinity:[ ]+([+-]?[0-9]*[.]?[0-9]+)[ ]+\(kcal/mol\)", out)
     return [float(x) for x in matches]
@@ -48,6 +56,14 @@ def smina_score(rdmols, receptor_file):
             scores = calculate_smina_score(receptor_file, tmp_file)
 
     return scores
+
+
+def smina_objective(molecules, receptor):
+    """Maximize negative affinity. Never rank a partially scored batch."""
+    affinities = smina_score(molecules, receptor)
+    if len(affinities) != len(molecules) or not np.isfinite(affinities).all():
+        raise ValueError(f"Expected {len(molecules)} finite smina scores, got {affinities}")
+    return [-affinity for affinity in affinities]
 
 
 def sdf_to_pdbqt(sdf_file, pdbqt_outfile, mol_id):
