@@ -153,7 +153,9 @@ if __name__ == "__main__":
     parser.add_argument('--checkpoint', type=Path, default='checkpoints/crossdocked_fullatom_cond.ckpt')
     parser.add_argument('--pdbfile', type=str, default='example/5ndu.pdb')
     parser.add_argument('--ref_ligand', type=str, default='example/5ndu_linked_mols.sdf')
-    parser.add_argument('--objective', type=str, default='sa', choices={'qed', 'sa'})
+    parser.add_argument('--objective', type=str, default='sa', choices={'qed', 'sa', 'smina_score'})
+    parser.add_argument('--receptor', type=Path,
+                        help='Prepared smina receptor (default: --pdbfile with .pdbqt suffix)')
     parser.add_argument('--timesteps', type=int, default=100)
     parser.add_argument('--population_size', type=int, default=100)
     parser.add_argument('--evolution_steps', type=int, default=10)
@@ -164,12 +166,28 @@ if __name__ == "__main__":
 
     args = parser.parse_args()
 
-    pdb_id = Path(args.pdbfile).stem
+    if args.objective == 'smina_score':
+        from analysis.docking import smina_objective
+        receptor = args.receptor or Path(args.pdbfile).with_suffix('.pdbqt')
+        if not receptor.is_file():
+            parser.error(f"Missing prepared receptor: {receptor}. Specify --receptor.")
+
+        def score_batch(molecules):
+            return smina_objective(molecules, receptor)
+    else:
+        properties = MoleculeProperties()
+        objective = properties.calculate_qed if args.objective == 'qed' else properties.calculate_sa
+
+        def score_batch(molecules):
+            return [objective(mol) for mol in molecules]
 
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     population_size = args.population_size
     evolution_steps = args.evolution_steps
     top_k = args.top_k
+
+    if not 1 <= top_k <= population_size:
+        parser.error('Require 1 <= top_k <= population_size')
 
     # Load model
     model = LigandPocketDDPM.load_from_checkpoint(
@@ -184,63 +202,38 @@ if __name__ == "__main__":
     pocket = model.prepare_pocket(residues, repeats=population_size)
 
 
-    if args.objective == 'qed':
-        objective_function = MoleculeProperties().calculate_qed
-    elif args.objective == 'sa':
-        objective_function = MoleculeProperties().calculate_sa
-    else:
-        ### IMPLEMENT YOUR OWN OBJECTIVE
-        ### FUNCTIONS HERE 
-        raise ValueError(f"Objective function {args.objective} not recognized.")
-
     ref_mol = Chem.SDMolSupplier(args.ref_ligand)[0]
-
-    # Store molecules in history dataframe 
-    buffer = pd.DataFrame(columns=['generation', 'score', 'fate' 'mol', 'smiles'])
-
-    # Population initialization
-    buffer = buffer.append({'generation': 0,
-                            'score': objective_function(ref_mol),
+    buffer = pd.DataFrame([{'generation': 0, 'score': score_batch([ref_mol])[0],
                             'fate': 'initial', 'mol': ref_mol,
-                            'smiles': Chem.MolToSmiles(ref_mol)}, ignore_index=True)
+                            'smiles': Chem.MolToSmiles(ref_mol)}])
 
     for generation_idx in range(evolution_steps):
 
-        if generation_idx == 0:
-            molecules = buffer['mol'].tolist() * population_size
-        else:
-            # Select top k molecules from previous generation
-            previous_gen = buffer[buffer['generation'] == generation_idx]
-            top_k_molecules = previous_gen.nlargest(top_k, 'score')['mol'].tolist()
-            molecules = top_k_molecules * (population_size // top_k)
+        previous_gen = buffer[buffer['generation'] == generation_idx]
+        parents = previous_gen.nlargest(top_k, 'score')
+        if generation_idx:
+            buffer.loc[parents.index, 'fate'] = 'survived'
 
-            # Update the fate of selected top k molecules in the buffer
-            buffer.loc[buffer['generation'] == generation_idx, 'fate'] = 'survived'
-
-            # Ensure the right number of molecules
-            if len(molecules) < population_size:
-                molecules += [random.choice(molecules) for _ in range(population_size - len(molecules))]
-
-
-        # Diversify molecules
-        assert len(molecules) == population_size, f"Wrong number of molecules: {len(molecules)} when it should be {population_size}"
-        print(f"Generation {generation_idx}, mean score: {np.mean([objective_function(mol) for mol in molecules])}")
+        # Replicate indices so the log uses the same scores as selection.
+        indices = parents.index.tolist() * (population_size // len(parents))
+        indices += [random.choice(indices) for _ in range(population_size - len(indices))]
+        population = buffer.loc[indices]
+        molecules = population['mol'].tolist()
+        print(f"Generation {generation_idx}, mean score: {population['score'].mean()}")
         molecules = diversify_ligands(model,
                                     pocket,
                                     molecules,
                                 timesteps=args.timesteps,
                                 sanitize=True,
                                 relax_iter=(200 if args.relax else 0))
-        
-        
-        # Evaluate and save molecules
-        for mol in molecules:
-            buffer = buffer.append({'generation': generation_idx + 1,
-            'score': objective_function(mol),
-            'fate': 'purged',
-            'mol': mol,
-            'smiles': Chem.MolToSmiles(mol)}, ignore_index=True)
 
+        if not molecules:
+            raise RuntimeError(f"No valid molecules in generation {generation_idx + 1}")
+        generation = pd.DataFrame({
+            'generation': generation_idx + 1, 'score': score_batch(molecules),
+            'fate': 'purged', 'mol': molecules,
+            'smiles': [Chem.MolToSmiles(mol) for mol in molecules]})
+        buffer = pd.concat([buffer, generation], ignore_index=True)
 
     # Make SDF files
     utils.write_sdf_file(args.outfile, molecules)
